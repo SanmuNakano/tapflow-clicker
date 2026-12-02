@@ -4,6 +4,7 @@ import errno
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import Mock, call
 from uuid import uuid4
@@ -14,6 +15,37 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtTest import QSignalSpy
 
 from tapflow.single_instance import SingleInstanceGuard
+
+
+def _run_secondary_process(app, name: str) -> int:
+    proc = subprocess.Popen(
+        [sys.executable, "-c", """
+import sys
+from PySide6.QtCore import QCoreApplication
+from tapflow.single_instance import SingleInstanceGuard
+app = QCoreApplication([])
+guard = SingleInstanceGuard(sys.argv[1])
+try:
+    sys.exit(int(guard.acquire()))
+finally:
+    guard.close()
+""", name],
+        cwd=Path(__file__).resolve().parents[1],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 10.0
+    while proc.poll() is None:
+        app.processEvents()
+        if time.monotonic() > deadline:
+            proc.kill()
+            raise TimeoutError("secondary instance probe timed out")
+        time.sleep(0.01)
+    app.processEvents()
+    stdout, stderr = proc.communicate()
+    assert proc.returncode == 0, f"secondary failed ({proc.returncode}): {stdout}{stderr}"
+    return proc.returncode
 
 
 def test_named_instance_activation_cleanup_and_stale_socket(app):
@@ -33,28 +65,18 @@ def test_named_instance_activation_cleanup_and_stale_socket(app):
     try:
         assert first.acquire() and first.acquire()
         # A second process must finish sending SHOW before its Qt objects are destroyed.
-        subprocess.run([sys.executable, "-c", """
-import sys
-from PySide6.QtCore import QCoreApplication
-from tapflow.single_instance import SingleInstanceGuard
-app = QCoreApplication([])
-guard = SingleInstanceGuard(sys.argv[1])
-try:
-    sys.exit(int(guard.acquire()))
-finally:
-    guard.close()
-""", name], cwd=Path(__file__).resolve().parents[1], check=True, timeout=10)
+        _run_secondary_process(app, name)
         assert woke.count() or woke.wait(2000)
-        assert not second.acquire()
-        second.close()
-        second.close()
+        _run_secondary_process(app, name)
         assert woke.count() == 2 or woke.wait(2000)
         first.close()
         first.close()
         if sys.platform != "win32":
             assert not path.exists()
         assert second.acquire()
-        assert not first.acquire()
+        woke_second = QSignalSpy(second.activated)
+        _run_secondary_process(app, name)
+        assert woke_second.count() or woke_second.wait(2000)
     finally:
         second.close()
         first.close()

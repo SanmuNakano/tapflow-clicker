@@ -9,24 +9,27 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 DEFAULT_SERVER_NAME = "tapflow-clicker-v1"
 _SHOW = b"SHOW\n"
-_TIMEOUT_MS = 1000
+_TIMEOUT_MS = 2500
 
 
 def _allow_windows_activation(peer: QLocalSocket) -> None:
     # The newly launched process can pass its foreground permission to the
     # owner of this named pipe before requesting that its window be activated.
-    import ctypes
-    from ctypes import wintypes
+    try:
+        import ctypes
+        from ctypes import wintypes
 
-    get_owner = ctypes.WinDLL("kernel32").GetNamedPipeServerProcessId
-    get_owner.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)]
-    get_owner.restype = wintypes.BOOL
-    pid = wintypes.ULONG()
-    if get_owner(peer.socketDescriptor(), ctypes.byref(pid)):
-        allow = ctypes.WinDLL("user32").AllowSetForegroundWindow
-        allow.argtypes = [wintypes.DWORD]
-        allow.restype = wintypes.BOOL
-        allow(pid.value)
+        get_owner = ctypes.WinDLL("kernel32").GetNamedPipeServerProcessId
+        get_owner.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)]
+        get_owner.restype = wintypes.BOOL
+        pid = wintypes.ULONG()
+        if get_owner(int(peer.socketDescriptor()), ctypes.byref(pid)):
+            allow = ctypes.WinDLL("user32").AllowSetForegroundWindow
+            allow.argtypes = [wintypes.DWORD]
+            allow.restype = wintypes.BOOL
+            allow(pid.value)
+    except Exception:
+        pass
 
 
 class SingleInstanceGuard(QObject):
@@ -72,8 +75,11 @@ class SingleInstanceGuard(QObject):
                 _allow_windows_activation(peer)
             if peer.write(_SHOW) != len(_SHOW):
                 raise OSError(peer.errorString())
+            peer.flush()
             while peer.bytesToWrite():
                 if not peer.waitForBytesWritten(_TIMEOUT_MS):
+                    if peer.bytesToWrite() == 0:
+                        break
                     raise OSError(peer.errorString())
             return True
         finally:
