@@ -20,6 +20,8 @@ from tapflow.ui import MainWindow, MiniOverlay
 def window(app, tmp_path, monkeypatch):
     errors = []
     def qt_message(kind, context, message):
+        if message.startswith("QFontDatabase: Cannot find font directory"):
+            return
         if kind in (QtMsgType.QtWarningMsg, QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg):
             errors.append(message)
     old = qInstallMessageHandler(qt_message)
