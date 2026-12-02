@@ -42,6 +42,7 @@ jobs:
             --onedir \
             --noconfirm \
             --name TapFlow \
+            --icon assets/icons/tapflow.icns \
             --osx-bundle-identifier app.tapflow.clicker \
             --paths src \
             main.py
@@ -54,7 +55,7 @@ jobs:
           path: dist/TapFlow-macOS-arm64.zip
 
   build-windows:
-    name: Build Windows (.exe)
+    name: Build Windows (Portable + EXE + MSIX)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -78,23 +79,57 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: pytest -v
 
-      - name: Build TapFlow.exe
+      - name: Build Windows Portable (.zip), MSIX (.msix), and Single-File (.exe)
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          # 1. --onedir build (faster startup, lower AV false positives, base for MSIX)
+          python -m PyInstaller `
+            --windowed `
+            --onedir `
+            --noconfirm `
+            --name TapFlow `
+            --icon assets/icons/tapflow.ico `
+            --version-file packaging/windows/version_info.txt `
+            --distpath dist_onedir `
+            --workpath build_onedir `
+            --paths src `
+            main.py
+          Compress-Archive -Path dist_onedir/TapFlow -DestinationPath dist/TapFlow-Windows-x64-Portable.zip -Force
+
+          # 2. MSIX package for Microsoft Store / enterprise signing
+          $TagVersion = "1.1.0.0"
+          if ($env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)$') {
+            $TagVersion = "$($Matches[1]).0"
+          }
+          & packaging/msix/build_msix.ps1 `
+            -AppDir dist_onedir/TapFlow `
+            -OutputMsix dist/TapFlow-Windows-x64.msix `
+            -Version $TagVersion
+
+          # 3. --onefile build (single executable convenience)
           python -m PyInstaller `
             --windowed `
             --onefile `
             --noconfirm `
             --name TapFlow `
+            --icon assets/icons/tapflow.ico `
+            --version-file packaging/windows/version_info.txt `
+            --distpath dist_onefile `
+            --workpath build_onefile `
             --paths src `
             main.py
-          Copy-Item dist/TapFlow.exe dist/TapFlow-Windows-x64.exe
+          Copy-Item dist_onefile/TapFlow.exe dist/TapFlow-Windows-x64.exe -Force
 
-      - name: Upload Windows artifact
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: TapFlow-Windows-x64
-          path: dist/TapFlow-Windows-x64.exe
+          path: |
+            dist/TapFlow-Windows-x64-Portable.zip
+            dist/TapFlow-Windows-x64.exe
+            dist/TapFlow-Windows-x64.msix
 
   publish-release:
     name: Publish GitHub Release
@@ -114,4 +149,6 @@ jobs:
           generate_release_notes: true
           files: |
             release-assets/TapFlow-macOS-arm64.zip
+            release-assets/TapFlow-Windows-x64-Portable.zip
             release-assets/TapFlow-Windows-x64.exe
+            release-assets/TapFlow-Windows-x64.msix

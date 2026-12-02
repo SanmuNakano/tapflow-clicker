@@ -1,15 +1,70 @@
 from __future__ import annotations
 
+import sys
+
 from PySide6.QtCore import QObject, QPoint, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QCursor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout, QWidget
 
+from ..platform.base import Point
 from .visuals import icon, palette
 from .widgets import button, label, refresh
 
 
 def desktop_ui():
     return QGuiApplication.platformName() not in ("offscreen", "minimal")
+
+
+def _draw_markers(painter, screen, points):
+    geometry = screen.geometry()
+    # GetCursorPos uses physical pixels on Windows. Qt keeps each monitor's
+    # native origin but scales its size. Quartz already reports logical points.
+    scale = screen.devicePixelRatio() if sys.platform == "win32" else 1.0
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    font = painter.font()
+    font.setBold(True)
+    font.setPixelSize(13)
+    painter.setFont(font)
+    painter.setBrush(QColor(37, 99, 235, 238))
+    painter.setPen(QPen(QColor("white"), 1.5))
+    for index, point in enumerate(points, 1):
+        x = (point.x - geometry.x()) / scale
+        y = (point.y - geometry.y()) / scale
+        if 0 <= x < geometry.width() and 0 <= y < geometry.height():
+            number = str(index)
+            diameter = max(26, painter.fontMetrics().horizontalAdvance(number) + 8)
+            badge = QRectF(x - diameter / 2, y - diameter / 2, diameter, diameter)
+            painter.drawEllipse(badge)
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, number)
+    painter.restore()
+
+
+class PointMarkersOverlay(QWidget):
+    """One input-transparent surface per screen, including mixed-DPI desktops."""
+
+    def __init__(self, screen):
+        flags = (Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+                 | Qt.WindowType.Tool | Qt.WindowType.WindowTransparentForInput
+                 | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.NoDropShadowWindowHint)
+        super().__init__(None, flags)
+        self.setScreen(screen)
+        self.setGeometry(screen.geometry())
+        screen.geometryChanged.connect(self.setGeometry)
+        for attribute in (Qt.WidgetAttribute.WA_TransparentForMouseEvents,
+                          Qt.WidgetAttribute.WA_TranslucentBackground, Qt.WidgetAttribute.WA_ShowWithoutActivating,
+                          Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, Qt.WidgetAttribute.WA_DeleteOnClose):
+            self.setAttribute(attribute)
+        self.points = ()
+
+    def set_points(self, points):
+        self.points = tuple(points)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        _draw_markers(painter, self.screen(), self.points)
+        painter.end()
 
 
 class PickSurface(QWidget):
@@ -66,6 +121,8 @@ class PickSurface(QWidget):
             if self.picker.multi:
                 tip = "点击添加    Shift + 点击连续添加    Esc 结束"
             p.drawText(box.adjusted(12, 31, -5, -4), Qt.AlignmentFlag.AlignVCenter, tip)
+        if self.picker.multi:
+            _draw_markers(p, self.screen(), self.picker.points)
         p.end()
 
     def mouseReleaseEvent(self, event):
@@ -75,7 +132,7 @@ class PickSurface(QWidget):
             except OSError as exc:
                 self.picker.fail(str(exc))
                 return
-            self.picker.picked.emit(point)
+            self.picker.record_pick(point)
             if not (self.picker.multi and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                 self.picker.close()
 
@@ -89,10 +146,18 @@ class ScreenPicker(QObject):
     finished = Signal()
     failed = Signal(str)
 
-    def __init__(self, mouse, multi, parent):
+    def __init__(self, mouse, multi, parent, points=()):
         super().__init__(parent)
         self.mouse, self.multi = mouse, multi
+        self.points = [Point(p.x, p.y) for p in points] if multi else []
         self.surfaces = []
+
+    def record_pick(self, point):
+        if self.multi:
+            self.points.append(point)
+            for surface in self.surfaces:
+                surface.update()
+        self.picked.emit(point)
 
     def show(self):
         current = QGuiApplication.screenAt(QCursor.pos())

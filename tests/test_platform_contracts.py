@@ -5,12 +5,84 @@ import importlib.util
 import queue
 import sys
 import threading
+from unittest.mock import Mock, call
 
 import pytest
 
 from tapflow.platform import macos_backend as mac
 from tapflow.platform import windows_backend as win
-from tapflow.platform.base import ClickMode, HotkeySpec, MouseButton, Point
+from tapflow.platform.base import ClickMode, HotkeySpec, MouseButton, Point, SUPPORTED_KEYS, normalize_key_name
+
+
+@pytest.mark.parametrize("name,canonical,vk,extended,code", [
+    (" spaceBAR ", "Space", 0x20, False, 49), ("Return", "Enter", 0x0D, False, 36),
+    ("TAB", "Tab", 0x09, False, 48), ("eScApE", "Esc", 0x1B, False, 53),
+    ("Backspace", "Backspace", 0x08, False, 51), ("up", "Up", 0x26, True, 126),
+    ("ArrowDown", "Down", 0x28, True, 125), ("LEFT", "Left", 0x25, True, 123),
+    ("Right", "Right", 0x27, True, 124),
+])
+def test_single_key_names_and_native_codes(name, canonical, vk, extended, code):
+    assert canonical in SUPPORTED_KEYS
+    assert normalize_key_name(name) == canonical
+    assert win.windows_key_vk(name) == (vk, extended)
+    assert mac.macos_key_keycode(name) == code
+
+
+def test_supported_single_key_set():
+    specials = "Space Enter Tab Esc Backspace Up Down Left Right".split()
+    expected = set(specials) | set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") | {f"F{i}" for i in range(1, 13)}
+    assert SUPPORTED_KEYS == expected
+    assert all(normalize_key_name(key.swapcase()) == key for key in expected)
+
+
+@pytest.mark.parametrize("raw", ["", " ", "F0", "F13", "Ctrl+A", "Delete", None, 1])
+def test_invalid_single_keys(raw):
+    for convert in (normalize_key_name, mac.macos_key_keycode, win.windows_key_vk):
+        with pytest.raises(ValueError):
+            convert(raw)
+
+
+@pytest.mark.parametrize("key,vk,scan,flags", [("up", 0x26, 0x48, 1), ("return", 0x0D, 0x1C, 0)])
+def test_sendinput_keyboard_contract(monkeypatch, key, vk, scan, flags):
+    user = Mock()
+    monkeypatch.setattr(win, "_dll", lambda name: user)
+    events = []
+
+    def send(n, ptr, size):
+        assert n == 1 and size == C.sizeof(win.INPUT)
+        item = C.cast(ptr, C.POINTER(win.INPUT)).contents
+        assert item.type == 1 and (item.ki.time, item.ki.dwExtraInfo) == (0, 0)
+        events.append((item.ki.wVk, item.ki.wScan, item.ki.dwFlags))
+        return 1
+
+    user.MapVirtualKeyW.return_value = scan
+    user.SendInput.side_effect = send
+    backend = win.WindowsMouseBackend()
+    backend.tap_key(key)
+    assert user.MapVirtualKeyW.call_args_list == [call(vk, 0)] * 2
+    assert events == [(vk, scan, flags), (vk, scan, flags | 2)]
+    user.SendInput.side_effect = None
+    user.SendInput.return_value = 0
+    with pytest.raises(OSError):
+        backend.key_up(key)
+
+
+def test_quartz_keyboard_contract(monkeypatch):
+    cg, release = Mock(), Mock()
+    cg.CGEventCreateKeyboardEvent.side_effect = [51, 52, 53, None]
+    monkeypatch.setattr(mac, "mouse_api", lambda: (cg, release, lambda: True))
+    backend = mac.MacOSMouseBackend()
+    backend.tap_key("Escape")
+    cg.CGEventPost.side_effect = OSError("post failed")
+    with pytest.raises(OSError, match="post failed"):
+        backend.key_down("Space")
+    with pytest.raises(OSError, match="创建键盘事件"):
+        backend.key_up("Space")
+    assert cg.CGEventCreateKeyboardEvent.call_args_list == [
+        call(None, 53, True), call(None, 53, False), call(None, 49, True), call(None, 49, False),
+    ]
+    assert cg.CGEventPost.call_args_list == [call(0, event) for event in (51, 52, 53)]
+    assert release.call_args_list == [call(event) for event in (51, 52, 53)]
 
 
 @pytest.mark.parametrize("text,canonical,win_code,mac_code", [

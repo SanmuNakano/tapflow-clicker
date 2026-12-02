@@ -4,9 +4,9 @@ from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QListWidget,
                                QVBoxLayout, QWidget)
 
-from ..config import MAX_START_DELAY_SEC, ClickConfig, IntervalUnit, SequencePoint
+from ..config import MAX_START_DELAY_SEC, ClickConfig, InputKind, IntervalUnit, SequencePoint, TargetMode
 from ..platform.base import ClickMode, MouseButton
-from .widgets import CadencePreview, Card, HotkeyRecorder, Segments, Switch, button, label, number, row
+from .widgets import CadencePreview, Card, HotkeyRecorder, KeyRecorder, Segments, Switch, button, label, number, row
 
 BUTTONS = [("left", "左键"), ("right", "右键"), ("middle", "中键")]
 MODES = [("single", "单击"), ("double", "双击"), ("hold", "按住")]
@@ -134,6 +134,8 @@ class TargetCard(Card):
 
     def __init__(self):
         super().__init__("点击目标", "target")
+        self.input_kind = Segments([(InputKind.MOUSE, "鼠标点击"), (InputKind.KEYBOARD, "键盘按键")])
+        self.header.addWidget(self.input_kind)
         self.target = Segments([("cursor", "跟随鼠标"), ("fixed", "固定坐标"), ("sequence", "多点循环")])
         self.box.addWidget(self.target)
         self.fixed_box = QWidget()
@@ -147,15 +149,35 @@ class TargetCard(Card):
             w.valueChanged.connect(self.changed)
         fixed.addWidget(button("◎  拾取屏幕坐标", slot=lambda: self.pick.emit()))
         self.box.addWidget(self.fixed_box)
+
+        self.keyboard_box = QWidget()
+        keyboard = QVBoxLayout(self.keyboard_box)
+        keyboard.setContentsMargins(0, 0, 0, 0)
+        self.key_recorder = KeyRecorder()
+        self.key_recorder.setMinimumHeight(30)
+        self.key_recorder.changed.connect(self.changed)
+        record = row(keyboard, 16)
+        record.addWidget(label("目标按键", "muted"))
+        record.addWidget(self.key_recorder, 1)
+        quick = row(keyboard, 16)
+        quick.addWidget(label("常用按键", "muted"))
+        shortcuts = QHBoxLayout()
+        shortcuts.setSpacing(5)
+        quick.addLayout(shortcuts, 1)
+        for name in ("Space", "Enter", "E", "Tab"):
+            shortcut = button(name, "quick", lambda _, key=name: self.key_recorder.set_key(key))
+            shortcuts.addWidget(shortcut, 1)
+        self.box.addWidget(self.keyboard_box)
+
         self.single = QWidget()
         layout = QVBoxLayout(self.single)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
         self.key, self.mode = Segments(BUTTONS), Segments(MODES)
-        for title, w in (("鼠标按键", self.key), ("点击方式", self.mode)):
-            line = row(layout)
-            line.addWidget(label(title, "muted"))
-            line.addSpacing(8)
+        self.mouse_key_label = label("鼠标按键", "muted")
+        for title, w in ((self.mouse_key_label, self.key), (label("点击方式", "muted"), self.mode)):
+            line = row(layout, 16)
+            line.addWidget(title)
             line.addWidget(w, 1)
             w.changed.connect(self.changed)
         self.box.addWidget(self.single)
@@ -167,6 +189,9 @@ class TargetCard(Card):
         picks.addWidget(button("◎  拾取屏幕坐标", slot=lambda: self.pick.emit()))
         picks.addWidget(button("＋ 手动添加", slot=lambda: self.add.emit()))
         picks.addStretch()
+        self.preview_button = button("预览标号", "record")
+        self.preview_button.setCheckable(True)
+        picks.addWidget(self.preview_button)
         self.list = QListWidget()
         self.list.setAccessibleName("多点顺序，双击编辑")
         self.list.setFixedHeight(88)
@@ -182,6 +207,7 @@ class TargetCard(Card):
             ops.addWidget(b)
         self.list.currentRowChanged.connect(self._buttons)
         self.box.addWidget(self.multi)
+        self.input_kind.changed.connect(self._mode)
         self.target.changed.connect(self._mode)
         self._mode()
         self._buttons()
@@ -191,11 +217,23 @@ class TargetCard(Card):
         for b, active in zip(self.ops, [i > 0, 0 <= i < n-1, i >= 0, i >= 0, n > 0]):
             b.setEnabled(active)
 
+    @property
+    def is_sequence(self):
+        return self.input_kind.value() == InputKind.MOUSE and self.target.value() == TargetMode.SEQUENCE
+
     def _mode(self):
-        target = self.target.value()
-        self.fixed_box.setVisible(target == "fixed")
-        self.single.setVisible(target != "sequence")
-        self.multi.setVisible(target == "sequence")
+        keyboard = self.input_kind.value() == InputKind.KEYBOARD
+        multi = self.is_sequence
+        self.target.setVisible(not keyboard)
+        self.fixed_box.setVisible(not keyboard and self.target.value() == TargetMode.FIXED)
+        self.key.setVisible(not keyboard)
+        self.mouse_key_label.setVisible(not keyboard)
+        self.keyboard_box.setVisible(keyboard)
+        self.mode.buttons[ClickMode.SINGLE].setText("单次" if keyboard else "单击")
+        self.single.setVisible(not multi)
+        self.multi.setVisible(multi)
+        if not multi:
+            self.preview_button.setChecked(False)
         self.changed.emit()
 
     def redraw(self, selected=0):
@@ -237,6 +275,8 @@ class TargetCard(Card):
         self.redraw()
 
     def load(self, cfg):
+        self.input_kind.select(cfg.input_kind)
+        self.key_recorder.set_key(cfg.key_name)
         self.target.select(cfg.target_mode)
         self.x.setValue(cfg.fixed_x)
         self.y.setValue(cfg.fixed_y)

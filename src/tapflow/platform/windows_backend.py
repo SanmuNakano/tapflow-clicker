@@ -5,10 +5,26 @@ import sys
 import threading
 from typing import Callable, Optional
 
-from .base import HotkeyBackend, HotkeySpec, MouseBackend, MouseButton, Point
+from .base import HotkeyBackend, HotkeySpec, MouseBackend, MouseButton, Point, normalize_key_name
 
 DWORD, LONG, WORD = C.c_uint32, C.c_int32, C.c_uint16
 PTR = C.c_size_t
+INPUT_KEYBOARD = 1
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+_ARROW_VKS = {"Left": 0x25, "Up": 0x26, "Right": 0x27, "Down": 0x28}
+_SPECIAL_VKS = {"Space": 0x20, "Enter": 0x0D, "Tab": 0x09, "Esc": 0x1B, "Backspace": 0x08}
+
+
+def windows_key_vk(key: str) -> tuple[int, bool]:
+    key = normalize_key_name(key)
+    if key in _ARROW_VKS:
+        return _ARROW_VKS[key], True
+    if key in _SPECIAL_VKS:
+        return _SPECIAL_VKS[key], False
+    if len(key) == 1:
+        return ord(key), False
+    return 0x70 + int(key[1:]) - 1, False
 
 
 class MOUSEINPUT(C.Structure):
@@ -85,6 +101,7 @@ class WindowsMouseBackend(MouseBackend):
         self.get_pos = _bind(user, "GetCursorPos", LONG, C.POINTER(POINT))
         self.metric = _bind(user, "GetSystemMetrics", C.c_int, C.c_int)
         self.send = _bind(user, "SendInput", DWORD, DWORD, C.POINTER(INPUT), C.c_int)
+        self.map_key = _bind(user, "MapVirtualKeyW", C.c_uint, C.c_uint, C.c_uint)
 
     def position(self) -> Point:
         p = POINT()
@@ -107,9 +124,24 @@ class WindowsMouseBackend(MouseBackend):
                  MouseButton.MIDDLE: (32, 64)}
         self._input(flags[button][0 if down else 1])
 
+    def _key_event(self, key: str, flags: int) -> None:
+        vk, extended = windows_key_vk(key)
+        scan = self.map_key(vk, 0)  # MAPVK_VK_TO_VSC
+        if extended:
+            flags |= KEYEVENTF_EXTENDEDKEY
+        item = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags))
+        if self.send(1, C.byref(item), C.sizeof(INPUT)) != 1:
+            raise OSError("Windows 未能发送键盘输入，请检查目标窗口的权限级别")
+
+    def key_down(self, key: str) -> None:
+        self._key_event(key, 0)
+
+    def key_up(self, key: str) -> None:
+        self._key_event(key, KEYEVENTF_KEYUP)
+
 
 def windows_keycode(spec: HotkeySpec):
-    key = 0x6F + int(spec.key[1:]) if len(spec.key) > 1 else ord(spec.key)
+    key, _ = windows_key_vk(spec.key)
     modifiers = {"Alt": 1, "Ctrl": 2, "Shift": 4, "Cmd": 8}
     return key, sum(modifiers[mod] for mod in spec.modifiers)
 

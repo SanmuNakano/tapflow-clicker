@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import sys
-from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QPropertyAnimation, QSize, Qt, Signal
+from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPropertyAnimation, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import (QAbstractSpinBox, QButtonGroup, QCheckBox, QDoubleSpinBox, QFrame,
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QDoubleSpinBox, QFrame,
                                QHBoxLayout, QLabel, QPushButton, QScrollArea, QScroller, QSizePolicy,
-                               QSpinBox, QVBoxLayout)
+                               QSpinBox, QVBoxLayout, QWidget)
 
-from ..platform.base import HotkeySpec
+from ..platform.base import HotkeySpec, normalize_key_name
 from .visuals import icon, palette
 
 
@@ -164,26 +164,96 @@ class Switch(QCheckBox):
         p.end()
 
 
-class HotkeyRecorder(QPushButton):
-    listening = Signal(bool)
-    captured = Signal(str)
-    invalid = Signal(str)
+def _letter_digit_or_function(key):
+    if Qt.Key.Key_F1 <= key <= Qt.Key.Key_F12:
+        return f"F{key - Qt.Key.Key_F1 + 1}"
+    if Qt.Key.Key_A <= key <= Qt.Key.Key_Z or Qt.Key.Key_0 <= key <= Qt.Key.Key_9:
+        return chr(key)
+    return None
 
-    def __init__(self):
+
+class _RecorderButton(QPushButton):
+    listening = Signal(bool)
+
+    def __init__(self, value, prompt):
         super().__init__()
         self.setObjectName("record")
         self.setCheckable(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.value = "F6"
+        self.value = value
+        self.prompt = prompt
         self.setText(self.value)
-        self.setToolTip("录制全局快捷键，Esc 取消")
         self.toggled.connect(self._listen)
 
     def _listen(self, active):
-        self.setText("请按下快捷键…" if active else self.value)
+        self.setText(self.prompt if active else self.value)
         if active:
             self.setFocus()
+            QApplication.instance().installEventFilter(self)
+        else:
+            QApplication.instance().removeEventFilter(self)
         self.listening.emit(active)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.MouseButtonPress and isinstance(watched, QWidget) and watched is not self:
+            self.setChecked(False)
+        return False
+
+    def focusOutEvent(self, event):
+        self.setChecked(False)
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event):
+        self.setChecked(False)
+        super().hideEvent(event)
+
+
+class KeyRecorder(_RecorderButton):
+    changed = Signal(str)
+    _special_keys = {
+        Qt.Key.Key_Space: "Space", Qt.Key.Key_Return: "Enter", Qt.Key.Key_Enter: "Enter",
+        Qt.Key.Key_Tab: "Tab", Qt.Key.Key_Escape: "Esc", Qt.Key.Key_Backspace: "Backspace",
+        Qt.Key.Key_Up: "Up", Qt.Key.Key_Down: "Down", Qt.Key.Key_Left: "Left", Qt.Key.Key_Right: "Right",
+    }
+
+    def __init__(self):
+        super().__init__("Space", "请按目标按键…")
+        self.setAccessibleName("录制目标按键")
+        self.setToolTip("点击录制单个按键，再次点击或点击外部取消")
+
+    def set_key(self, value):
+        key = normalize_key_name(value)
+        changed = key != self.value
+        self.value = key
+        self.setChecked(False)
+        self.setText(key)
+        if changed:
+            self.changed.emit(key)
+
+    def event(self, event):
+        # Intercept Tab before focus traversal. Finish on release so the global
+        # hotkey stays suspended through auto-repeat of the recorded key.
+        if self.isChecked():
+            if event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+                event.accept()
+                return True
+            if event.type() == QEvent.Type.KeyRelease:
+                mod = Qt.KeyboardModifier
+                if not event.isAutoRepeat() and event.modifiers() in (mod.NoModifier, mod.KeypadModifier):
+                    name = self._special_keys.get(event.key()) or _letter_digit_or_function(event.key())
+                    if name:
+                        self.set_key(name)
+                return True
+        return super().event(event)
+
+
+class HotkeyRecorder(_RecorderButton):
+    captured = Signal(str)
+    invalid = Signal(str)
+
+    def __init__(self):
+        super().__init__("F6", "请按下快捷键…")
+        self.setToolTip("录制全局快捷键，Esc 取消")
 
     def keyPressEvent(self, event):
         if not self.isChecked():
@@ -196,11 +266,8 @@ class HotkeyRecorder(QPushButton):
             return
         if key in (Qt.Key.Key_Control, Qt.Key.Key_Meta, Qt.Key.Key_Shift, Qt.Key.Key_Alt):
             return
-        if Qt.Key.Key_F1 <= key <= Qt.Key.Key_F12:
-            keyname = "F" + str(key - Qt.Key.Key_F1 + 1)
-        elif Qt.Key.Key_A <= key <= Qt.Key.Key_Z or Qt.Key.Key_0 <= key <= Qt.Key.Key_9:
-            keyname = chr(key)
-        else:
+        keyname = _letter_digit_or_function(key)
+        if keyname is None:
             self.invalid.emit("请选择 F1–F12、字母或数字键，可搭配修饰键")
             return
         ctrl, meta = "Ctrl", "Cmd"
@@ -212,11 +279,6 @@ class HotkeyRecorder(QPushButton):
                  if event.modifiers() & flag]
         self.captured.emit(str(HotkeySpec.parse("+".join(parts + [keyname]))))
         self.setChecked(False)
-
-    def focusOutEvent(self, event):
-        if self.isChecked():
-            self.setChecked(False)
-        super().focusOutEvent(event)
 
 
 class CadencePreview(QFrame):

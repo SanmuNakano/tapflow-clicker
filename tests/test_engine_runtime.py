@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from tapflow.config import ClickConfig, IntervalUnit, SequencePoint, StopCondition, TargetMode
+from tapflow.config import ClickConfig, InputKind, IntervalUnit, SequencePoint, StopCondition, TargetMode
 from tapflow.engine import ClickEngine, EngineState, interval_with_jitter
 from tapflow.platform.base import ClickMode, MouseButton, Point
 from tapflow.platform.mock_backend import MockMouseBackend
@@ -189,3 +189,97 @@ def test_invalid_run_refused_before_thread_creation(cfg):
     with pytest.raises(ValueError):
         engine.start(cfg)
     assert engine.snapshot().state == EngineState.IDLE
+
+
+@pytest.mark.parametrize("mode,taps", [(ClickMode.SINGLE, 1), (ClickMode.DOUBLE, 2)])
+def test_keyboard_actions_use_global_interval_and_count(mode, taps, monkeypatch):
+    delays = []
+
+    def jitter(base, spread):
+        delays.append((base, spread))
+        return base
+
+    monkeypatch.setattr("tapflow.engine.interval_with_jitter", jitter)
+    mouse = MockMouseBackend()
+    snap = run(mouse, input_kind="keyboard", key_name="return", click_mode=mode,
+               target_mode=TargetMode.SEQUENCE, jitter_ms=2)
+    assert snap.stop_reason == "count" and snap.click_count == 3
+    assert mouse.key_events == [("down", "Enter"), ("up", "Enter")] * (3 * taps)
+    assert delays == [(1, 2)] * 2 and not mouse.events and not mouse.pressed_keys
+
+
+@pytest.mark.parametrize("mode", [ClickMode.HOLD, ClickMode.SINGLE])
+@pytest.mark.parametrize("failure", ["down", "up"])
+def test_keyboard_errors_stop_and_release(mode, failure):
+    mouse = MockMouseBackend()
+    errors = []
+    engine = ClickEngine(mouse, on_error=errors.append)
+    mouse.fail_next_key_down = failure == "down"
+    mouse.fail_next_key_up = failure == "up"
+    engine.start(ClickConfig(input_kind=InputKind.KEYBOARD, click_mode=mode,
+                             stop_condition=StopCondition.COUNT, max_clicks=1))
+    engine.join(1)
+    assert engine.snapshot().stop_reason == "error"
+    assert len(errors) == 1 and isinstance(errors[0], OSError)
+    assert mouse.key_events == [("down", "Space")] + [("up", "Space")] * (2 if failure == "up" else 1)
+    assert not mouse.pressed_keys
+
+
+@pytest.mark.parametrize("mode", [ClickMode.SINGLE, ClickMode.HOLD])
+def test_keyboard_duration_excludes_countdown_and_interrupts_long_wait(mode):
+    mouse = MockMouseBackend()
+    snap = run(mouse, input_kind=InputKind.KEYBOARD, click_mode=mode, start_delay_sec=0.04,
+               max_duration_sec=0.03, interval_value=10000, stop_condition=StopCondition.DURATION)
+    assert snap.stop_reason == "duration" and snap.click_count == 1 and snap.elapsed_sec >= 0.03
+    assert mouse.key_events == [("down", "Space"), ("up", "Space")] and not mouse.pressed_keys
+
+
+@pytest.mark.parametrize("corner", [False, True])
+@pytest.mark.parametrize("countdown", [False, True])
+def test_keyboard_interrupt_during_hold_or_countdown(corner, countdown):
+    ready = threading.Event()
+    mouse = MockMouseBackend()
+    engine = ClickEngine(mouse, on_progress=lambda _: ready.set())
+    engine.start(ClickConfig(input_kind="keyboard", click_mode=ClickMode.HOLD,
+                             start_delay_sec=10 if countdown else 0, failsafe_enabled=corner))
+    try:
+        assert ready.wait(1)
+        assert mouse.pressed_keys == (set() if countdown else {"Space"})
+        if corner:
+            mouse.move(Point(2, 2))
+        else:
+            engine.stop()
+        engine.join(0.3)
+        assert engine.snapshot().stop_reason == ("failsafe" if corner else "manual")
+        assert mouse.key_events == ([] if countdown else [("down", "Space"), ("up", "Space")])
+        assert not mouse.pressed_keys
+    finally:
+        engine.stop()
+        engine.join()
+
+
+def test_keyboard_checks_actual_corner_before_first_press():
+    mouse = MockMouseBackend(Point(0, 0))
+    snap = run(mouse, input_kind="keyboard", target_mode=TargetMode.FIXED)
+    assert snap.stop_reason == "failsafe" and not mouse.key_events and not mouse.events
+
+
+def test_keyboard_double_tap_honors_failsafe_between_taps():
+    class MovingCursor(MockMouseBackend):
+        def tap_key(self, key):
+            super().tap_key(key)
+            self.move(Point(0, 0))
+
+    mouse = MovingCursor()
+    snap = run(mouse, input_kind="keyboard", click_mode=ClickMode.DOUBLE)
+    assert snap.stop_reason == "failsafe" and snap.click_count == 0
+    assert mouse.key_events == [("down", "Space"), ("up", "Space")] and not mouse.pressed_keys
+
+
+@pytest.mark.parametrize("changes", [dict(key_name="Ctrl+A"), dict(input_kind="unknown"),
+                                     dict(click_mode="hold", stop_condition="count", target_mode="sequence")])
+def test_invalid_keyboard_run_refused_before_thread_creation(changes, monkeypatch):
+    cfg = replace(ClickConfig(input_kind=InputKind.KEYBOARD), **changes)
+    monkeypatch.setattr(threading, "Thread", lambda **kw: pytest.fail("worker created"))
+    with pytest.raises(ValueError):
+        ClickEngine(MockMouseBackend()).start(cfg)

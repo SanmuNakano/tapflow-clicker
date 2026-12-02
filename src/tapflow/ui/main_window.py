@@ -5,15 +5,16 @@ from functools import partial
 from typing import Optional
 
 from PySide6.QtCore import QPoint, QSize, Qt, QTimer, Signal, Slot
-from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QInputDialog, QMainWindow,
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QInputDialog, QLabel, QMainWindow,
                                QMenu, QSystemTrayIcon, QVBoxLayout, QWidget)
 
-from ..config import ClickConfig, ConfigManager, SequencePoint, StopCondition, TargetMode
+from ..config import ClickConfig, ConfigManager, InputKind, SequencePoint, StopCondition, TargetMode
 from ..engine import ClickEngine, EngineState
 from ..platform import native_backends
 from ..platform.base import ClickMode, HotkeyBackend, HotkeySpec, MouseBackend, MouseButton, Point
+from ..single_instance import SingleInstanceGuard
 from .cards import RhythmCard, StepDialog, StopCard, TargetCard
-from .overlays import MiniOverlay, ScreenPicker, desktop_ui
+from .overlays import MiniOverlay, PointMarkersOverlay, ScreenPicker, desktop_ui
 from .visuals import icon, palette, style_app
 from .widgets import SmoothScrollArea, button, label, refresh, row
 
@@ -24,7 +25,8 @@ class MainWindow(QMainWindow):
     state_changed = Signal()
 
     def __init__(self, mouse: Optional[MouseBackend] = None, hotkeys: Optional[HotkeyBackend] = None,
-                 store: Optional[ConfigManager] = None, *, engine: Optional[ClickEngine] = None):
+                 store: Optional[ConfigManager] = None, *, engine: Optional[ClickEngine] = None,
+                 guard: Optional[SingleInstanceGuard] = None):
         super().__init__()
         if engine is not None:
             if mouse is not None and mouse is not engine.mouse:
@@ -44,6 +46,8 @@ class MainWindow(QMainWindow):
         self._phase = None
         self._mini_placed = False
         self.picker = None
+        self.guard = guard
+        self.point_markers = {}
         self.setWindowTitle("TapFlow 轻点连点器")
         self.resize(484, 700)
         self.setMinimumSize(438, 425)
@@ -66,6 +70,7 @@ class MainWindow(QMainWindow):
         self.permission = self._permission_banner()
         layout.addWidget(self.permission)
         self.rhythm, self.target, self.stopping = RhythmCard(), TargetCard(), StopCard()
+        self._rhythm_title = self.rhythm.findChild(QLabel, "cardTitle")
         self.cards = [self.rhythm, self.target, self.stopping]
         for card in self.cards:
             layout.addWidget(card)
@@ -79,6 +84,11 @@ class MainWindow(QMainWindow):
         self.mini.restore_requested.connect(self.show_main)
         self.target.pick.connect(self.pick_coordinates)
         self.target.add.connect(self.add_manual)
+        self.target.changed.connect(self._sync_markers)
+        self.target.preview_button.toggled.connect(self._sync_markers)
+        QApplication.instance().screenAdded.connect(self._sync_markers)
+        QApplication.instance().screenRemoved.connect(self._sync_markers)
+        self.target.key_recorder.listening.connect(self._recording)
         recorder = self.stopping.recorder
         recorder.listening.connect(self._recording)
         recorder.captured.connect(self._capture)
@@ -108,6 +118,8 @@ class MainWindow(QMainWindow):
         if self.store.notice:
             self.message(self.store.notice)
         self.sync()
+        if self.guard is not None:
+            self.guard.activated.connect(self.show_main)
         QApplication.instance().aboutToQuit.connect(self.shutdown)
 
     def _header(self, outer):
@@ -140,7 +152,7 @@ class MainWindow(QMainWindow):
         w.setObjectName("permission")
         layout = QVBoxLayout(w)
         layout.setContentsMargins(11, 8, 11, 8)
-        layout.addWidget(label("允许辅助功能后，TapFlow 才能发送鼠标点击"))
+        layout.addWidget(label("允许辅助功能后，TapFlow 才能发送鼠标点击和键盘按键"))
         line = row(layout)
         line.addWidget(button("打开系统设置", slot=self._open_settings))
         line.addWidget(button("重新检测", slot=self.check_permission))
@@ -209,6 +221,7 @@ class MainWindow(QMainWindow):
         unit = r.interval_unit
         return ClickConfig(interval_value=r.ms / unit.milliseconds, interval_unit=unit,
                            jitter_ms=r.jitter.value(), start_delay_sec=r.delay.value(),
+                           input_kind=InputKind(t.input_kind.value()), key_name=t.key_recorder.value,
                            target_mode=TargetMode(t.target.value()), fixed_x=t.x.value(), fixed_y=t.y.value(),
                            sequence_points=list(t.steps), button=MouseButton(t.key.value()),
                            click_mode=ClickMode(t.mode.value()), stop_condition=StopCondition(s.stop.value()),
@@ -223,13 +236,19 @@ class MainWindow(QMainWindow):
         finally:
             self._loading = previous
         self._update_preview()
+        self._sync_markers()
         self._edited()
 
     def _update_preview(self):
-        multi = self.target.target.value() == "sequence"
+        multi = self.target.is_sequence
         intervals = tuple(max(1, s.delay_ms) for s in self.target.steps) if multi else (self.rhythm.ms,)
         r = self.rhythm
-        r.interval_title.setText("新点间隔" if multi else "点击间隔")
+        action = "按键" if self.target.input_kind.value() == InputKind.KEYBOARD else "点击"
+        self._rhythm_title.setText(f"{action}节奏")
+        r.interval_title.setText("新点间隔" if multi else f"{action}间隔")
+        r.interval.setAccessibleName(r.interval_title.text())
+        r.preview.setAccessibleName(f"一秒内的{action}节奏预览")
+        r.preview.setToolTip(f"每条蓝线表示一次{action}动作，按标称间隔预览一秒")
         r.preview.intervals = intervals
         r.preview.update()
         if intervals:
@@ -239,9 +258,28 @@ class MainWindow(QMainWindow):
             r.cps.setText("— CPS")
         r.cps.setToolTip("按所有点后间隔计算的平均每秒动作数" if multi else "按当前间隔计算的每秒动作数")
 
+    @Slot()
+    def _sync_markers(self):
+        if self._loading:
+            return
+        preview = (not self._closed and self.target.preview_button.isChecked() and self.target.is_sequence
+                   and self.target.steps and not self.picker and not self.mini.isVisible()
+                   and self.engine.snapshot().state == EngineState.IDLE)
+        screens = QApplication.screens() if preview else []
+        for screen in list(self.point_markers):
+            if screen not in screens:
+                self.point_markers.pop(screen).close()
+        for screen in screens:
+            if screen not in self.point_markers:
+                self.point_markers[screen] = PointMarkersOverlay(screen)
+            overlay = self.point_markers[screen]
+            overlay.set_points(self.target.steps)
+            overlay.show()
+
     def _edited(self):
         if not self._loading and not self._closed:
             self._update_preview()
+            self.sync()
             self._dirty = True
             self.save_timer.start()
 
@@ -277,6 +315,7 @@ class MainWindow(QMainWindow):
         for card in self.cards:
             card.recolor(dark)
         self.stopping.recorder.setIcon(icon("keyboard", c["muted"]))
+        self.target.key_recorder.setIcon(icon("keyboard", c["muted"]))
         self._phase = None
         self.sync()
 
@@ -346,6 +385,7 @@ class MainWindow(QMainWindow):
     def _unbind(self):
         self._generation += 1
         self._bound = False
+        self._phase = None
         self.hotkeys.unregister()
 
     def _bind(self, value):
@@ -397,12 +437,14 @@ class MainWindow(QMainWindow):
             return
         if self.engine.snapshot().state != EngineState.IDLE:
             self.engine.stop()
-        elif not self.picker and not self.stopping.recorder.isChecked() and not QApplication.activeModalWidget():
+        elif not (self.picker or self.stopping.recorder.isChecked() or self.target.key_recorder.isChecked()
+                  or QApplication.activeModalWidget()):
             if self.check_permission():
                 self.show_main()
                 self.scroll.ensureWidgetVisible(self.permission)
                 return
             try:
+                self.target.preview_button.setChecked(False)
                 self.engine.start(self.settings())
                 self.message("")
             except (ValueError, OSError) as exc:
@@ -415,12 +457,14 @@ class MainWindow(QMainWindow):
             return
         state = self.engine.snapshot()
         active = state.state != EngineState.IDLE
+        if active:
+            self.target.preview_button.setChecked(False)
         if active and not self.poll.isActive():
             self.poll.start()
         elif not active:
             self.poll.stop()
         reason = {"manual": "手动停止", "failsafe": "触发左上角紧急停止", "duration": "已到限定时长",
-                  "count": "已到限定次数", "error": "点击中止"}.get(state.stop_reason, "")
+                  "count": "已到限定次数", "error": "运行中止"}.get(state.stop_reason, "")
         if state.state == EngineState.COUNTDOWN:
             title = f"倒计时 {state.countdown_remaining_sec}s"
         elif active:
@@ -428,8 +472,18 @@ class MainWindow(QMainWindow):
         else:
             title = "待机"
         suffix = f" · {state.click_count}" if state.state == EngineState.RUNNING else ""
-        self.status.setText("●  " + title + suffix)
+        keyboard = self.target.input_kind.value() == InputKind.KEYBOARD
+        target = f"按键 {self.target.key_recorder.value}" if keyboard else "鼠标点击"
+        if self.target.key_recorder.isChecked():
+            status = "录制目标按键"
+        elif self.stopping.recorder.isChecked():
+            status = "录制全局快捷键"
+        else:
+            status = f"{title}{suffix} · {target}"
+        self.status.setText("●  " + status)
         mini_title = "紧急停止" if state.stop_reason == "failsafe" else title
+        if keyboard:
+            mini_title += f" · {target}"
         self.mini.update_state(state.state.value, state.click_count, mini_title, self.store.settings.theme == "dark")
         text = "停止连点" if active else "开始连点"
         if self._phase != (state.state, reason):
@@ -449,11 +503,12 @@ class MainWindow(QMainWindow):
         if state.state == EngineState.COUNTDOWN:
             self.result.setText(title)
         seconds = int(state.elapsed_sec)
-        self.stats.setText(f"已点击  {state.click_count} 次     ·     运行  {seconds // 60:02}:{seconds % 60:02}")
+        self.stats.setText(f"已执行  {state.click_count} 次     ·     运行  {seconds // 60:02}:{seconds % 60:02}")
 
     def show_mini(self):
         if self._closed or self.picker:
             return
+        self.target.preview_button.setChecked(False)
         if not self._mini_placed:
             self.mini.move(self.frameGeometry().topLeft() + QPoint(10, 12))
             self._mini_placed = True
@@ -461,6 +516,7 @@ class MainWindow(QMainWindow):
         self.mini.show()
         self.hide()
 
+    @Slot()
     def show_main(self):
         if self._closed:
             return
@@ -469,6 +525,7 @@ class MainWindow(QMainWindow):
             return
         self.showNormal()
         self.mini.hide()
+        self._sync_markers()
         if desktop_ui():
             self.raise_()
             self.activateWindow()
@@ -482,9 +539,11 @@ class MainWindow(QMainWindow):
             self.target.append(dlg.step())
 
     def pick_coordinates(self):
-        if self.picker or self.engine.snapshot().state != EngineState.IDLE:
+        if (self.picker or self.target.input_kind.value() != InputKind.MOUSE
+                or self.engine.snapshot().state != EngineState.IDLE):
             return
-        self.picker = ScreenPicker(self.mouse, self.target.target.value() == TargetMode.SEQUENCE, self)
+        self.picker = ScreenPicker(self.mouse, self.target.is_sequence, self, points=self.target.steps)
+        self._sync_markers()
         self.picker.picked.connect(self._picked)
         self.picker.finished.connect(self._end_pick)
         self.picker.failed.connect(self.message)
@@ -511,6 +570,8 @@ class MainWindow(QMainWindow):
         if self._closed:
             return
         self._closed = True
+        self.target.preview_button.setChecked(False)
+        self._sync_markers()
         self.poll.stop()
         self.permission_poll.stop()
         self.save_timer.stop()
@@ -527,6 +588,8 @@ class MainWindow(QMainWindow):
         self.tray.hide()
         self.mini.hide()
         self._save()
+        if self.guard is not None:
+            self.guard.close()
 
     def closeEvent(self, event):
         self.shutdown()

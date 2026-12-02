@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from threading import Lock
 from typing import Callable, Optional
 
-from .base import HotkeyBackend, HotkeySpec, MouseBackend, MouseButton, Point
+from .base import HotkeyBackend, HotkeySpec, MouseBackend, MouseButton, Point, normalize_key_name
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,10 @@ class MockMouseBackend(MouseBackend):
         self._lock = Lock()
         self.events: list[MouseEvent] = []
         self.pressed: set[MouseButton] = set()
+        self.key_events: list[tuple[str, str]] = []
+        self.pressed_keys: set[str] = set()
+        self.fail_next_key_down = False  # Simulate a partially successful press.
+        self.fail_next_key_up = False    # Simulate a release that needs to be retried.
 
     def position(self) -> Point:
         with self._lock:
@@ -38,6 +42,24 @@ class MockMouseBackend(MouseBackend):
             else:
                 self.pressed.discard(button)
             self.events.append(MouseEvent("down" if down else "up", point, button, state))
+
+    def key_down(self, key: str) -> None:
+        key = normalize_key_name(key)
+        with self._lock:
+            self.pressed_keys.add(key)
+            self.key_events.append(("down", key))
+            if self.fail_next_key_down:
+                self.fail_next_key_down = False
+                raise OSError("模拟键盘按下失败")
+
+    def key_up(self, key: str) -> None:
+        key = normalize_key_name(key)
+        with self._lock:
+            self.key_events.append(("up", key))
+            if self.fail_next_key_up:
+                self.fail_next_key_up = False
+                raise OSError("模拟键盘释放失败")
+            self.pressed_keys.discard(key)
 
 
 class MockHotkeyBackend(HotkeyBackend):

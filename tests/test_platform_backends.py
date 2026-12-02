@@ -40,6 +40,8 @@ def test_native_keycodes(keys, windows_codes, mac_codes):
         spec = HotkeySpec.parse(key)
         assert win.windows_keycode(spec) == (windows_code, 0), key
         assert mac.macos_keycode(spec) == (mac_code, 0), key
+        assert win.windows_key_vk(key.lower()) == (windows_code, False), key
+        assert mac.macos_key_keycode(key.lower()) == mac_code, key
 
 
 @pytest.mark.parametrize("modifiers,windows_mask,mac_mask", [
@@ -86,6 +88,8 @@ def test_normalize_rejects_invalid_extents(width, height):
 def test_mac_framework_bindings_and_read_only_queries():
     cg, release, trusted = mac.mouse_api()
     assert cg.CGEventCreateMouseEvent.argtypes == (mac.Ref, mac.UInt, mac.CGPoint, mac.UInt)
+    assert cg.CGEventCreateKeyboardEvent.argtypes == (mac.Ref, C.c_uint16, C.c_bool)
+    assert cg.CGEventCreateKeyboardEvent.restype is mac.Ref
     assert cg.CGEventPost.argtypes == (mac.UInt, mac.Ref)
     assert release.argtypes == (mac.Ref,)
     assert trusted.restype is C.c_bool

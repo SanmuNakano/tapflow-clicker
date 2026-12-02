@@ -11,7 +11,12 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional, Union
 
-from .platform.base import ClickMode, HotkeySpec, MouseButton
+from .platform.base import ClickMode, HotkeySpec, MouseButton, normalize_key_name
+
+
+class InputKind(str, Enum):
+    MOUSE = "mouse"
+    KEYBOARD = "keyboard"
 
 
 class TargetMode(str, Enum):
@@ -81,6 +86,8 @@ class ClickConfig:
     max_clicks: int = 100
     max_duration_sec: float = 30
     failsafe_enabled: bool = True
+    input_kind: str = InputKind.MOUSE
+    key_name: str = "Space"
 
     @property
     def interval_ms(self) -> float:
@@ -106,6 +113,8 @@ class ClickConfig:
             raise ValueError("固定坐标须为整数")
         if type(self.failsafe_enabled) is not bool:
             raise ValueError("紧急停止设置须为布尔值")
+        InputKind(self.input_kind)
+        self.key_name = normalize_key_name(self.key_name)
         MouseButton(self.button)
         ClickMode(self.click_mode)
         TargetMode(self.target_mode)
@@ -116,9 +125,10 @@ class ClickConfig:
             if not isinstance(point, SequencePoint):
                 raise ValueError("无效的序列点")
             point.validate()
-        if for_run and self.target_mode == TargetMode.SEQUENCE and not self.sequence_points:
+        mouse_sequence = self.input_kind == InputKind.MOUSE and self.target_mode == TargetMode.SEQUENCE
+        if for_run and mouse_sequence and not self.sequence_points:
             raise ValueError("请先添加一个序列点")
-        if (for_run and self.target_mode != TargetMode.SEQUENCE and self.click_mode == ClickMode.HOLD
+        if (for_run and not mouse_sequence and self.click_mode == ClickMode.HOLD
                 and self.stop_condition == StopCondition.COUNT and self.max_clicks != 1):
             raise ValueError("持续按住只按下一次，请将次数设为 1 或选择手动停止、限定时长")
 
@@ -130,11 +140,15 @@ class Preset:
     builtin: bool = False
 
 
+_NATURAL_RHYTHM = "自然节奏 (180ms ±40ms)"
+_OLD_RHYTHM_NAMES = {"柔和防检测", "柔和防检测 (180ms ±40ms)"}
+
+
 def _builtin_presets() -> list[Preset]:
     return [
         Preset("日常通用 (100ms)", ClickConfig(), True),
         Preset("极速连点 (15ms)", ClickConfig(interval_value=15), True),
-        Preset("柔和防检测 (180ms ±40ms)", ClickConfig(interval_value=180, jitter_ms=40), True),
+        Preset(_NATURAL_RHYTHM, ClickConfig(interval_value=180, jitter_ms=40), True),
     ]
 
 
@@ -167,7 +181,7 @@ def _decode_config(raw: dict) -> ClickConfig:
     if not isinstance(raw, dict):
         raise ValueError("无效的点击配置")
     values = {f.name: raw[f.name] for f in fields(ClickConfig) if f.name in raw}
-    for key, enum in (("interval_unit", IntervalUnit), ("button", MouseButton),
+    for key, enum in (("input_kind", InputKind), ("interval_unit", IntervalUnit), ("button", MouseButton),
                       ("click_mode", ClickMode), ("target_mode", TargetMode),
                       ("stop_condition", StopCondition)):
         if key in values:
@@ -271,6 +285,16 @@ class ConfigManager:
                 except _INVALID:
                     self.notice = "已跳过损坏的方案"
             settings.presets = list(presets.values())
+            names = set(presets)
+            for preset in settings.presets:
+                if preset.builtin and preset.name in _OLD_RHYTHM_NAMES:
+                    name = _NATURAL_RHYTHM
+                    suffix = 2
+                    while name in names:  # Preserve user presets that already use the new name.
+                        name = f"{_NATURAL_RHYTHM} ({suffix})"
+                        suffix += 1
+                    preset.name = name
+                    names.add(name)
         return settings
 
     def save(self, settings: Optional[AppSettings] = None) -> None:

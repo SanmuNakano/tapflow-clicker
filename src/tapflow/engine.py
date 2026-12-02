@@ -8,10 +8,11 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
+from functools import partial
 from typing import Callable, Optional, TypeVar
 
-from .config import ClickConfig, StopCondition, TargetMode
-from .platform.base import ClickMode, MouseBackend, MouseButton, Point
+from .config import ClickConfig, InputKind, StopCondition, TargetMode
+from .platform.base import ClickMode, MouseBackend, MouseButton, Point, release_key
 
 
 class EngineState(str, Enum):
@@ -197,8 +198,15 @@ class ClickEngine:
         self.mouse.move(point)
         return point, button, mode, delay
 
+    def _release_mouse(self, button: MouseButton, point: Point) -> None:
+        try:
+            point = self.mouse.position()
+        except Exception:
+            pass  # Use the point of the press if the current position is unavailable.
+        self.mouse.release(button, point)
+
     def _run(self, cfg: ClickConfig) -> None:
-        held: Optional[tuple[MouseButton, Point]] = None
+        release: Optional[Callable[[], None]] = None
         errors: list[Exception] = []
         reason = "error"
         try:
@@ -210,20 +218,32 @@ class ClickEngine:
             count = 0
             while True:
                 self._wait_until(due, end, cfg.failsafe_enabled)
-                point, button, mode, delay = self._target(cfg, count)
-                self._check_stop(end)
-                if mode == ClickMode.HOLD:
-                    held = button, point  # Arm cleanup even if the native press partially succeeds.
-                    self.mouse.press(button, point)
+                if cfg.input_kind == InputKind.KEYBOARD:
+                    delay = cfg.interval_ms
+                    for _ in range(2 if cfg.click_mode == ClickMode.DOUBLE else 1):
+                        if cfg.failsafe_enabled:
+                            self._check_corner(self.mouse.position())
+                        self._check_stop(end)
+                        if cfg.click_mode == ClickMode.HOLD:
+                            release = partial(release_key, self.mouse, cfg.key_name)
+                            self.mouse.key_down(cfg.key_name)
+                        else:
+                            self.mouse.tap_key(cfg.key_name)
                 else:
-                    self.mouse.click(button, mode, point)
+                    point, button, mode, delay = self._target(cfg, count)
+                    self._check_stop(end)
+                    if mode == ClickMode.HOLD:
+                        release = partial(self._release_mouse, button, point)
+                        self.mouse.press(button, point)
+                    else:
+                        self.mouse.click(button, mode, point)
                 count += 1
                 with self._lock:
                     self._count = count
                 self._emit(self._progress, self.snapshot())
                 if cfg.stop_condition == StopCondition.COUNT and count >= cfg.max_clicks:
                     raise _Finished("count")
-                if held is not None:
+                if release is not None:
                     self._wait_until(math.inf, end, cfg.failsafe_enabled)
                 interval = interval_with_jitter(delay, cfg.jitter_ms) / 1000
                 due += interval
@@ -235,14 +255,9 @@ class ClickEngine:
         except Exception as exc:
             errors.append(exc)
         finally:
-            if held is not None:
-                button, release_point = held
+            if release is not None:
                 try:
-                    release_point = self.mouse.position()
-                except Exception:
-                    pass  # Use the point of the press if the current position is unavailable.
-                try:
-                    self.mouse.release(button, release_point)
+                    release()
                 except Exception as exc:
                     reason = "error"
                     errors.append(exc)

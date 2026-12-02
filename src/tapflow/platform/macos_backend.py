@@ -8,7 +8,7 @@ import threading
 from functools import lru_cache
 from typing import Callable, Optional
 
-from .base import HotkeyBackend, HotkeySpec, MouseBackend, MouseButton, Point
+from .base import HotkeyBackend, HotkeySpec, MouseBackend, MouseButton, Point, normalize_key_name
 
 
 class CGPoint(C.Structure):
@@ -48,6 +48,7 @@ def mouse_api():
     _bind(cg, "CGEventCreate", Ref, Ref)
     _bind(cg, "CGEventGetLocation", CGPoint, Ref)
     _bind(cg, "CGEventCreateMouseEvent", Ref, Ref, UInt, CGPoint, UInt)
+    _bind(cg, "CGEventCreateKeyboardEvent", Ref, Ref, C.c_uint16, C.c_bool)
     _bind(cg, "CGEventSetIntegerValueField", None, Ref, UInt, C.c_int64)
     _bind(cg, "CGEventPost", None, UInt, Ref)
     _bind(cg, "CGSessionCopyCurrentDictionary", Ref)
@@ -96,6 +97,21 @@ class MacOSMouseBackend(MouseBackend):
                                   MouseButton.MIDDLE: (2, 25, 26)}[button]
         self._post(press if down else release, number, point, state)
 
+    def _key_event(self, key: str, down: bool) -> None:
+        event = self.cg.CGEventCreateKeyboardEvent(None, macos_key_keycode(key), down)
+        if not event:
+            raise OSError("无法创建键盘事件")
+        try:
+            self.cg.CGEventPost(0, event)  # kCGHIDEventTap
+        finally:
+            self._cf_release(event)
+
+    def key_down(self, key: str) -> None:
+        self._key_event(key, True)
+
+    def key_up(self, key: str) -> None:
+        self._key_event(key, False)
+
 
 _KEYCODES = dict(zip("ASDFHGZXCVBQWERYT", (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17)))
 _KEYCODES.update(dict(zip("123465", range(18, 24))))
@@ -103,6 +119,12 @@ _KEYCODES.update({"9": 25, "7": 26, "8": 28, "0": 29, "O": 31, "U": 32, "I": 34,
                   "P": 35, "L": 37, "J": 38, "K": 40, "N": 45, "M": 46})
 _KEYCODES.update({"F" + str(i): code for i, code in
                   enumerate((122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111), 1)})
+_KEYCODES.update({"Space": 49, "Enter": 36, "Tab": 48, "Esc": 53, "Backspace": 51,
+                  "Up": 126, "Down": 125, "Left": 123, "Right": 124})
+
+
+def macos_key_keycode(key: str) -> int:
+    return _KEYCODES[normalize_key_name(key)]
 
 
 def macos_keycode(spec: HotkeySpec):
