@@ -1,13 +1,13 @@
-# TapFlow 轻点连点器
+# TapFlow 轻点鼠标连点器 (Auto Clicker)
 
 [![CI](https://github.com/SanmuNakano/tapflow-clicker/actions/workflows/ci.yml/badge.svg)](https://github.com/SanmuNakano/tapflow-clicker/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/SanmuNakano/tapflow-clicker?color=2563EB)](https://github.com/SanmuNakano/tapflow-clicker/releases)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2563EB.svg)](#快速开始)
+[![Platform](https://img.shields.io/badge/platform-Mac%20(macOS)%20%7C%20Windows-2563EB.svg)](#快速开始)
 [![Python](https://img.shields.io/badge/python-3.9%2B-3776AB.svg)](#方式二从源码运行)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10B981.svg)](LICENSE)
 
-一款界面简洁好看清晰、开箱即用的跨平台桌面连点器，原生支持 **Windows** 与 **macOS**。  
-选好目标与节奏，按 **F6** 即可全局开始或停止；默认开启左上角紧急停止保护；支持主窗口、迷你悬浮胶囊条与系统托盘同步控制。
+一款界面简洁好看清晰、开箱即用的跨平台桌面**鼠标连点器（Auto Clicker）**，原生同时支持 **Mac (macOS)** 与 **Windows (Win)**。  
+选好点击目标与节奏，按 **F6** 即可全局开始或停止；支持固定坐标拾取、多点循环点击、随机抖动防检测、按住不放与左上角紧急停止；提供浅色 / 深色双主题、迷你悬浮胶囊条与系统托盘同步控制。
 
 ## 界面预览
 

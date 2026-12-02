@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tapflow-clicker"
 version = "1.0.0"
-description = "Clean, lightweight cross-platform desktop auto-clicker for Windows and macOS."
+description = "TapFlow 轻点鼠标连点器 — Clean cross-platform desktop auto-clicker for Mac (macOS) and Windows."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
